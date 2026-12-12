@@ -536,7 +536,10 @@ public final class VoiceTranslation {
         return fallback;
     }
 
-    private static void toast(Context owner, String text) { Toast.makeText(owner, text, Toast.LENGTH_LONG).show(); }
+    private static void toast(Context owner, String text) {
+        if (owner == null || text == null) return;
+        Toast.makeText(owner.getApplicationContext(), text, Toast.LENGTH_LONG).show();
+    }
 
     static final class Session implements Player.Listener {
         final Activity owner;
@@ -712,11 +715,11 @@ public final class VoiceTranslation {
             active = false;
             String text = message == null ? "Traducción detenida" : message;
             setStatus(text, true);
-            Log.w(TAG, "Session failed: " + text);
+            Log.e(TAG, "Session failed: " + text);
             MAIN.post(() -> {
                 if (current == this) current = null;
-                close();
                 toast(owner, text);
+                close();
             });
         }
 

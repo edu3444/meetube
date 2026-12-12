@@ -4,10 +4,14 @@ import android.util.Base64;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Call;
 import okhttp3.MediaType;
@@ -20,6 +24,11 @@ import okhttp3.Response;
 /** One cancellable session. No retries: a timed out paid request may already have run. */
 final class VoiceProvider {
     private static final MediaType JSON = MediaType.parse("application/json; charset=utf-8");
+    private static final ExecutorService CLEANUP = Executors.newCachedThreadPool(r -> {
+        Thread thread = new Thread(r, "voice-http-cleanup");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final OkHttpClient client;
     private static OkHttpClient newClient() { return new OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS)
@@ -43,15 +52,32 @@ final class VoiceProvider {
     VoiceProvider(VoiceConfig config) { this(config, newClient()); }
     VoiceProvider(VoiceConfig config, OkHttpClient client) { this.config = config; this.client = client; }
 
-    synchronized void cancelCurrent() {
-        if (call != null) call.cancel();
+    /** Main-thread safe: cancels socket off the UI thread to avoid NetworkOnMainThreadException. */
+    void cancelCurrent() {
+        final Call toCancel;
+        synchronized (this) {
+            toCancel = call;
+        }
+        if (toCancel != null) {
+            CLEANUP.execute(() -> {
+                try { toCancel.cancel(); } catch (Throwable ignored) {}
+            });
+        }
     }
 
-    synchronized void close() {
-        closed = true;
-        if (call != null) call.cancel();
-        client.connectionPool().evictAll();
-        client.dispatcher().executorService().shutdown();
+    /** Main-thread safe: evicting TLS sockets writes close_notify and must run off the UI thread. */
+    void close() {
+        final Call toCancel;
+        synchronized (this) {
+            closed = true;
+            toCancel = call;
+            call = null;
+        }
+        CLEANUP.execute(() -> {
+            try { if (toCancel != null) toCancel.cancel(); } catch (Throwable ignored) {}
+            try { client.connectionPool().evictAll(); } catch (Throwable ignored) {}
+            try { client.dispatcher().executorService().shutdown(); } catch (Throwable ignored) {}
+        });
     }
 
     String translate(byte[] wav) throws Exception {
@@ -79,11 +105,7 @@ final class VoiceProvider {
             return extractGeminiText(result);
         }
         if (!config.grokModel.matches("[A-Za-z0-9._-]+")) throw new IOException("Modelo Grok no válido");
-        MultipartBody form = new MultipartBody.Builder().setType(MultipartBody.FORM)
-                .addFormDataPart("model", "grok-voice-transcribe-2.0")
-                .addFormDataPart("file", "speech.wav", RequestBody.create(MediaType.parse("audio/wav"), wav)).build();
-        String transcript = send(new Request.Builder().url("https://api.x.ai/v1/stt")
-                .header("Authorization", "Bearer " + config.grokKey).post(form).build()).optString("text", "").trim();
+        String transcript = transcribeWithGrok(wav);
         if (transcript.isEmpty()) return "";
         JSONObject body = new JSONObject().put("model", config.grokModel)
                 .put("temperature", .3).put("top_p", .95)
@@ -96,13 +118,34 @@ final class VoiceProvider {
         return extractGrokText(result);
     }
 
-    /** Minimal text-only check to verify API key, model ID and network connectivity. */
+    private String transcribeWithGrok(byte[] wav) throws Exception {
+        try {
+            return callGrokStt("https://api.x.ai/v1/stt", "grok-voice-transcribe-2.0", wav);
+        } catch (HttpException error) {
+            if (error.code != 404) throw error;
+            return callGrokStt("https://api.x.ai/v1/audio/transcriptions", "grok-stt", wav);
+        }
+    }
+
+    private String callGrokStt(String url, String model, byte[] wav) throws Exception {
+        MultipartBody form = new MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("model", model)
+                .addFormDataPart("file", "speech.wav", RequestBody.create(MediaType.parse("audio/wav"), wav)).build();
+        return send(new Request.Builder().url(url)
+                .header("Authorization", "Bearer " + config.grokKey).post(form).build())
+                .optString("text", "").trim();
+    }
+
+    /** Minimal request verifying API key, model ID, audio support (Gemini) and connectivity. */
     void testConnection() throws Exception {
         if ("Gemini".equals(config.provider)) {
             if (!config.geminiModel.matches("[A-Za-z0-9._-]+")) throw new IOException("Modelo Gemini no válido");
+            JSONArray parts = new JSONArray()
+                    .put(new JSONObject().put("text", "Reply with OK."))
+                    .put(new JSONObject().put("inlineData", new JSONObject().put("mimeType", "audio/wav")
+                            .put("data", Base64.encodeToString(tinySilentWav(), Base64.NO_WRAP))));
             JSONObject body = new JSONObject().put("contents", new JSONArray()
-                    .put(new JSONObject().put("parts", new JSONArray()
-                            .put(new JSONObject().put("text", "Reply with OK.")))));
+                    .put(new JSONObject().put("parts", parts)));
             send(new Request.Builder()
                     .url("https://generativelanguage.googleapis.com/v1beta/models/" + config.geminiModel + ":generateContent")
                     .header("x-goog-api-key", config.geminiKey)
@@ -117,6 +160,17 @@ final class VoiceProvider {
         send(new Request.Builder().url("https://api.x.ai/v1/chat/completions")
                 .header("Authorization", "Bearer " + config.grokKey)
                 .post(RequestBody.create(JSON, body.toString())).build());
+    }
+
+    private static byte[] tinySilentWav() {
+        int pcmBytes = 16000 / 10 * 2; // 100ms mono 16kHz PCM16
+        ByteBuffer out = ByteBuffer.allocate(44 + pcmBytes).order(ByteOrder.LITTLE_ENDIAN);
+        out.put(new byte[] {'R', 'I', 'F', 'F'}).putInt(36 + pcmBytes);
+        out.put(new byte[] {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '}).putInt(16);
+        out.putShort((short) 1).putShort((short) 1).putInt(16000).putInt(32000);
+        out.putShort((short) 2).putShort((short) 16);
+        out.put(new byte[] {'d', 'a', 't', 'a'}).putInt(pcmBytes);
+        return out.array();
     }
 
     /** Fetches available model IDs directly from the selected provider's API. */
@@ -224,8 +278,9 @@ final class VoiceProvider {
         }
         try (Response response = pending.execute()) {
             if (!response.isSuccessful()) {
-                // Do not leak credentials or user audio through server error bodies.
-                throw new HttpException(response.code(), formatHttpError(response.code()));
+                // Only extract strict structured API reason codes; never leak free-form server bodies.
+                String errorCode = extractSafeErrorCode(response);
+                throw new HttpException(response.code(), formatHttpError(response.code(), errorCode));
             }
             if (response.body() == null) throw new IOException("Respuesta API vacía");
             okio.BufferedSource source = response.body().source();
@@ -237,24 +292,72 @@ final class VoiceProvider {
         }
     }
 
-    private String formatHttpError(int code) {
+    private static String extractSafeErrorCode(Response response) {
+        try {
+            if (response.body() == null) return "";
+            okio.BufferedSource source = response.body().source();
+            source.request(65_536L);
+            long len = Math.min(source.buffer().size(), 65_536L);
+            if (len <= 0) return "";
+            String raw = source.buffer().clone().readUtf8(len);
+            JSONObject json = new JSONObject(raw);
+            JSONObject err = json.optJSONObject("error");
+            if (err == null) return "";
+            StringBuilder codes = new StringBuilder();
+            String status = err.optString("status", "").trim();
+            if (status.matches("[A-Z0-9_]{3,40}")) codes.append(status);
+            JSONArray details = err.optJSONArray("details");
+            if (details != null) {
+                for (int i = 0; i < details.length(); i++) {
+                    JSONObject item = details.optJSONObject(i);
+                    if (item == null) continue;
+                    String reason = item.optString("reason", "").trim();
+                    if (reason.matches("[A-Z0-9_]{3,40}") && codes.indexOf(reason) < 0) {
+                        if (codes.length() > 0) codes.append('/');
+                        codes.append(reason);
+                    }
+                }
+            }
+            String type = err.optString("type", "").trim();
+            if (type.matches("[a-zA-Z0-9_.-]{3,40}") && codes.indexOf(type) < 0) {
+                if (codes.length() > 0) codes.append('/');
+                codes.append(type);
+            }
+            return codes.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private String formatHttpError(int code, String errorCode) {
         String model = config.activeModel();
+        String tag = errorCode.isEmpty() ? "HTTP " + code : "HTTP " + code + " · " + errorCode;
+        if (errorCode.contains("API_KEY_INVALID")) {
+            return "API " + config.provider + " (" + tag
+                    + "): la clave API no es válida. Revisa tu clave en ajustes.";
+        }
+        if (errorCode.contains("FAILED_PRECONDITION")) {
+            return "API " + config.provider + " (" + tag
+                    + "): cuenta, región o facturación no habilitada para este modelo.";
+        }
         if (code == 400) {
-            return "API " + config.provider + " (HTTP 400): petición o modelo '" + model + "' no compatible.";
+            return "API " + config.provider + " (" + tag
+                    + "): clave o modelo '" + model + "' no compatible.";
         }
         if (code == 401 || code == 403) {
-            return "API " + config.provider + " (HTTP " + code + "): clave API inválida o sin permisos.";
+            return "API " + config.provider + " (" + tag
+                    + "): clave API inválida o sin permisos.";
         }
         if (code == 404) {
-            return "API " + config.provider + " (HTTP 404): modelo '" + model
+            return "API " + config.provider + " (" + tag + "): modelo '" + model
                     + "' no encontrado. Pulsa 'Cargar modelos' en ajustes.";
         }
         if (code == 429) {
-            return "API " + config.provider + " (HTTP 429): límite de cuota o saldo agotado.";
+            return "API " + config.provider + " (" + tag + "): límite de cuota o saldo agotado.";
         }
         if (code >= 500) {
-            return "API " + config.provider + " (HTTP " + code + "): error temporal del servidor.";
+            return "API " + config.provider + " (" + tag + "): error temporal del servidor.";
         }
-        return "API " + config.provider + " (HTTP " + code + "). Revisa la clave, saldo y modelo en ajustes.";
+        return "API " + config.provider + " (" + tag + "). Revisa la clave, saldo y modelo en ajustes.";
     }
 }

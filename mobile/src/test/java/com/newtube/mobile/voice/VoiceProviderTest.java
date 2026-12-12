@@ -115,6 +115,25 @@ public class VoiceProviderTest {
         } finally { provider.close(); }
     }
 
+    @Test public void httpErrorExposesStructuredCodeWithoutLeakingRawMessage() throws Exception {
+        List<Request> requests = new ArrayList<>();
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            requests.add(chain.request());
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(400).message("Bad Request")
+                    .body(ResponseBody.create(MediaType.parse("application/json"),
+                            "{\"error\":{\"status\":\"INVALID_ARGUMENT\",\"message\":\"secret-user-info\","
+                                    + "\"details\":[{\"reason\":\"API_KEY_INVALID\"}]}}")).build();
+        }).build();
+        VoiceProvider provider = new VoiceProvider(new VoiceConfig(), client);
+        try { provider.translate(new byte[] {1}); fail("must reject 400"); }
+        catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("API_KEY_INVALID"));
+            assertFalse(expected.getMessage().contains("secret-user-info"));
+            assertEquals(1, requests.size());
+        } finally { provider.close(); }
+    }
+
     @Test public void configPersistsInPrivateNoBackupDirectoryAndResolvesLanguages() throws Exception {
         Application app = RuntimeEnvironment.getApplication();
         VoiceConfig config = new VoiceConfig(); config.grokKey = "local-test-key";
