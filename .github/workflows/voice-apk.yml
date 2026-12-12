@@ -1,0 +1,44 @@
+name: Voice translation APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/voice-translation]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'edu3444/meetube'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          java-version: '21'
+          distribution: temurin
+      - name: Test audio conversion
+        run: |
+          mkdir -p build/voice-tests
+          javac -d build/voice-tests mobile/src/stmobile/java/com/newtube/mobile/voice/VoicePcm.java tools/voice-tests/VoicePcmTest.java
+          java -cp build/voice-tests com.newtube.mobile.voice.VoicePcmTest
+      - name: Install Android platform
+        run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0' 'ndk;21.0.6113669'
+      - name: Build and verify voice module
+        run: |
+          chmod +x gradlew
+          ./gradlew :mobile:assembleStmobileDebug :mobile:testStmobileDebugUnitTest --tests 'com.newtube.mobile.voice.*' --stacktrace
+      - name: Keep installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeeTube-Voice-Beta-1
+          path: mobile/build/outputs/apk/stmobile/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

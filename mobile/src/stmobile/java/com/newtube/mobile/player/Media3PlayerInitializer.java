@@ -521,6 +521,7 @@ public class Media3PlayerInitializer {
     static final class PrerollRenderersFactory extends DefaultRenderersFactory {
         private final boolean mSkipOpusPreroll;
         private final BassSwap mBassSwap;
+        private boolean mCaptureVoice = true;
 
         PrerollRenderersFactory(Context context, boolean skipOpusPreroll, BassSwap bassSwap) {
             super(context);
@@ -568,6 +569,7 @@ public class Media3PlayerInitializer {
                     .setEnableFloatOutput(enableFloatOutput)
                     .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
                     .setAudioProcessors(new androidx.media3.common.audio.AudioProcessor[] {
+                            new com.newtube.mobile.voice.VoiceProcessor(context, mCaptureVoice),
                             HeadphoneEq.processor(context),
                             // MEETUNE(issue #281): Karaoke, MeeTune songs only
                             com.newtube.mobile.ui.meetune.MeeTuneKaraoke.processor(context),
@@ -623,7 +625,9 @@ public class Media3PlayerInitializer {
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 .setMaxAudioBitrate(maxAudioBitrate));
-        ExoPlayer player = new ExoPlayer.Builder(context, new PrerollRenderersFactory(context, false, bassSwap))
+        PrerollRenderersFactory tailRenderers = new PrerollRenderersFactory(context, false, bassSwap);
+        tailRenderers.mCaptureVoice = false;
+        ExoPlayer player = new ExoPlayer.Builder(context, tailRenderers)
                 .setTrackSelector(selector)
                 .build();
         player.setAudioAttributes(new AudioAttributes.Builder()

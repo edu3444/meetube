@@ -1168,6 +1168,9 @@ public final class PlayerPages {
                 () -> youTubeChannelTabs(context), on -> setYouTubeChannelTabs(context, on)));
 
         // MEETUBE(ask): the key Ask about this video sends to Gemini.
+        rows.add(SettingsRow.action(0, context.getString(R.string.mobile_voice_translation),
+                () -> "Gemini / Grok · audio a voz",
+                page -> com.newtube.mobile.voice.VoiceTranslation.showSettings(page.requireActivity())));
         rows.add(SettingsRow.action(0, context.getString(R.string.mobile_settings_gemini_key),
                 () -> context.getString(com.newtube.mobile.ui.playback.AskSheet.key(context).isEmpty()
                         ? R.string.mobile_settings_gemini_key_unset : R.string.mobile_settings_gemini_key_set),
