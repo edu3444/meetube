@@ -236,7 +236,8 @@ android {
                 // OAuth state. All manifest authorities already interpolate ${applicationId}, so they
                 // follow the suffix automatically. When the release keystore IS present this branch
                 // is skipped and debug keeps replacing release in place, exactly as before.
-                applicationIdSuffix ".debug"
+                applicationIdSuffix project.hasProperty('voiceSideBySide')
+                        ? ".debug." + project.property('voiceSideBySide') : ".debug"
             }
         }
         benchmark {

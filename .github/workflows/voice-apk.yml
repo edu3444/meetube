@@ -37,7 +37,7 @@ jobs:
       - name: Build and verify voice module
         run: |
           chmod +x gradlew
-          ./gradlew :mobile:assembleStmobileDebug :mobile:testStmobileDebugUnitTest --tests 'com.newtube.mobile.voice.*' --stacktrace
+          ./gradlew -PvoiceSideBySide=beta3 :mobile:assembleStmobileDebug :mobile:testStmobileDebugUnitTest --tests 'com.newtube.mobile.voice.*' --stacktrace
       - name: Keep installable APK
         uses: actions/upload-artifact@v4
         with:
