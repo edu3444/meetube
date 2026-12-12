@@ -55,6 +55,41 @@ public class VoiceProviderTest {
         provider.close();
     }
 
+    @Test public void listModelsFiltersGeminiAndGrokResponses() throws Exception {
+        VoiceConfig gemini = new VoiceConfig(); gemini.provider = "Gemini"; gemini.geminiKey = "k";
+        List<Request> geminiReqs = new ArrayList<>();
+        VoiceProvider gp = new VoiceProvider(gemini, client(geminiReqs,
+                "{\"models\":[{\"name\":\"models/gemini-2.5-flash\",\"supportedGenerationMethods\":[\"generateContent\"]},"
+                        + "{\"name\":\"models/text-embedding-004\",\"supportedGenerationMethods\":[\"embedContent\"]},"
+                        + "{\"name\":\"models/gemini-3.8-flash\",\"supportedGenerationMethods\":[\"generateContent\"]}]}"));
+        List<String> geminiModels = gp.listModels();
+        assertEquals(2, geminiModels.size());
+        assertTrue(geminiModels.contains("gemini-2.5-flash"));
+        assertTrue(geminiModels.contains("gemini-3.8-flash"));
+        gp.close();
+
+        VoiceConfig grok = new VoiceConfig(); grok.provider = "Grok"; grok.grokKey = "k";
+        List<Request> grokReqs = new ArrayList<>();
+        VoiceProvider xp = new VoiceProvider(grok, client(grokReqs,
+                "{\"data\":[{\"id\":\"grok-4.20-non-reasoning\"},{\"id\":\"grok-2-image\"},{\"id\":\"grok-4\"}]}"));
+        List<String> grokModels = xp.listModels();
+        assertEquals(2, grokModels.size());
+        assertEquals("grok-4.20-non-reasoning", grokModels.get(0));
+        assertTrue(grokModels.contains("grok-4"));
+        xp.close();
+    }
+
+    @Test public void testConnectionUsesTextOnlyEndpoint() throws Exception {
+        VoiceConfig config = new VoiceConfig(); config.geminiKey = "test-key";
+        List<Request> requests = new ArrayList<>();
+        VoiceProvider provider = new VoiceProvider(config, client(requests,
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]}}]}"));
+        provider.testConnection();
+        assertEquals(1, requests.size());
+        assertTrue(requests.get(0).url().encodedPath().contains(":generateContent"));
+        provider.close();
+    }
+
     @Test public void closedSessionNeverSendsAnotherRequest() throws Exception {
         List<Request> requests = new ArrayList<>();
         VoiceProvider provider = new VoiceProvider(new VoiceConfig(), client(requests, "{}"));
@@ -80,14 +115,17 @@ public class VoiceProviderTest {
         } finally { provider.close(); }
     }
 
-    @Test public void configPersistsInPrivateNoBackupDirectory() throws Exception {
+    @Test public void configPersistsInPrivateNoBackupDirectoryAndResolvesLanguages() throws Exception {
         Application app = RuntimeEnvironment.getApplication();
         VoiceConfig config = new VoiceConfig(); config.grokKey = "local-test-key";
-        config.language = "fr"; config.save(app);
+        config.language = "fr-FR"; config.save(app);
         assertTrue(new java.io.File(app.getNoBackupFilesDir(), "voice-translation.json").isFile());
         VoiceConfig read = VoiceConfig.load(app);
         assertEquals("local-test-key", read.grokKey);
-        assertEquals("fr", read.language);
+        assertEquals("fr-FR", read.language);
+        assertEquals(0, VoiceConfig.languagePresetIndex("es"));
+        assertTrue(VoiceConfig.languagePromptName("es").contains("Spanish"));
+        assertEquals(-1, VoiceConfig.languagePresetIndex("nl-NL"));
     }
 
     private static OkHttpClient client(List<Request> requests, String... responses) {

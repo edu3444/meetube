@@ -37,11 +37,11 @@ jobs:
       - name: Build and verify voice module
         run: |
           chmod +x gradlew
-          ./gradlew -PvoiceSideBySide=beta3 :mobile:assembleStmobileDebug :mobile:testStmobileDebugUnitTest --tests 'com.newtube.mobile.voice.*' --stacktrace
+          ./gradlew -PvoiceSideBySide=beta4 :mobile:assembleStmobileDebug :mobile:testStmobileDebugUnitTest --tests 'com.newtube.mobile.voice.*' --stacktrace
       - name: Keep installable APK
         uses: actions/upload-artifact@v4
         with:
-          name: MeeTube-Voice-Beta-3
+          name: MeeTube-Voice-Beta-4
           path: mobile/build/outputs/apk/stmobile/debug/*.apk
           if-no-files-found: error
           retention-days: 14

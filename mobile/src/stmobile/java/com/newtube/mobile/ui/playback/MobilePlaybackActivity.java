@@ -2970,7 +2970,9 @@ public class MobilePlaybackActivity extends MobileActivity
 
     @Override
     protected void onPause() {
-        com.newtube.mobile.voice.VoiceTranslation.stop();
+        if (!isChangingConfigurations()) {
+            com.newtube.mobile.voice.VoiceTranslation.stop();
+        }
         if (mVideoArea != null) {
             mVideoArea.removeCallbacks(mShortsSingleTap); // MEETUBE(issue #172): no tap after leaving.
         }
@@ -6441,7 +6443,8 @@ public class MobilePlaybackActivity extends MobileActivity
         // MEETUBE(ask): Ask about this video, here for Shorts too (their ⋮ opens this sheet).
         addMenuRow(content, sheet, R.drawable.ic_watch_ask, R.string.mobile_ask_title, null, true, this::showAskSheet);
         addMenuRow(content, sheet, R.drawable.ic_player_audio_track, R.string.mobile_voice_translation,
-                null, true, () -> com.newtube.mobile.voice.VoiceTranslation.show(this, mPlayer));
+                com.newtube.mobile.voice.VoiceTranslation.menuSummary(), true,
+                () -> com.newtube.mobile.voice.VoiceTranslation.show(this, mPlayer));
         // Speed: the native preset sheet; the exhaustive TV dialog nests behind its "More speeds".
         addMenuRow(content, sheet, R.drawable.ic_player_speed, R.string.mobile_player_speed,
                 currentSpeedLabel(), true, this::showSpeedSheet);

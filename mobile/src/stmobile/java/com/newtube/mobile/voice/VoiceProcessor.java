@@ -24,22 +24,26 @@ public final class VoiceProcessor extends BaseAudioProcessor {
     }
 
     @Override protected void onFlush() {
+        // Media3 flushes on routine seek/speed/adaptive events: discard partial PCM without killing
+        // the active translation session so playback keeps translating seamlessly.
+        if (pcm != null) pcm.reset();
+    }
+
+    @Override protected void onReset() {
         if (pcm != null) pcm.reset();
         pcm = null;
-        if (last != null && last.active) last.fail("El audio ha cambiado; vuelve a activar la traducción.");
         last = null;
     }
 
-    @Override protected void onReset() { onFlush(); }
-
     @Override protected void onQueueEndOfStream() {
-        if (pcm != null && last != null && last.active) pcm.finish();
+        if (pcm != null && last != null && last.active && !last.buffering) pcm.finish();
     }
 
     @Override public void queueInput(ByteBuffer input) {
         int inputPosition = input.position();
         int inputLimit = input.limit();
         int inputSize = input.remaining();
+        if (inputSize == 0) return;
         VoiceTranslation.Session session = VoiceTranslation.session(owner);
         if (session != last) {
             last = session;
@@ -47,7 +51,7 @@ public final class VoiceProcessor extends BaseAudioProcessor {
                     inputAudioFormat.channelCount, inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT,
                     session::offer);
         }
-        if (pcm != null) {
+        if (pcm != null && session != null && !session.buffering) {
             session.captured = true;
             pcm.accept(input);
         }

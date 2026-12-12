@@ -36,13 +36,15 @@ public class VoiceSessionTest {
         assertFalse("session drains only after delivery", session.active);
     }
 
-    @Test public void bufferingStopsVoiceInsteadOfRunningAheadOrDroppingWordsSilently() throws Exception {
+    @Test public void bufferingPausesCaptureWithoutKillingSessionAndResumesOnReady() throws Exception {
         VoiceTranslation.Session session = session();
         session.onPlaybackStateChanged(Player.STATE_BUFFERING);
-        assertFalse(session.active);
-        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
-        assertTrue(org.robolectric.shadows.ShadowToast.getTextOfLatestToast().toString().contains("cargando"));
-        assertTrue(session.closed);
+        assertTrue(session.active);
+        assertTrue(session.buffering);
+        assertFalse(session.closed);
+        session.onPlaybackStateChanged(Player.STATE_READY);
+        assertTrue(session.active);
+        assertFalse(session.buffering);
     }
 
     @Test public void pauseImmediatelyInvalidatesAudioAndPendingReplies() throws Exception {
@@ -52,9 +54,17 @@ public class VoiceSessionTest {
         assertNull(VoiceTranslation.session(session.owner));
     }
 
-    @Test public void seekImmediatelyInvalidatesOldAudio() throws Exception {
+    @Test public void seekAdvancesEpochToDropStaleAudioWithoutStoppingSession() throws Exception {
         VoiceTranslation.Session session = session();
+        int before = session.epoch.get();
         session.onPositionDiscontinuity(null, null, Player.DISCONTINUITY_REASON_SEEK);
+        assertTrue(session.active);
+        assertEquals(before + 1, session.epoch.get());
+    }
+
+    @Test public void autoTransitionStopsSessionForNextVideo() throws Exception {
+        VoiceTranslation.Session session = session();
+        session.onPositionDiscontinuity(null, null, Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
         assertFalse(session.active);
     }
 
