@@ -69,7 +69,11 @@ public final class VoiceProcessor extends BaseAudioProcessor {
                     }
                 }
             }
-            input.position(inputLimit);
+            // The input can start at a non-zero position. Compact the valid region to offset 0
+            // so the downstream sink receives exactly input.remaining() bytes, as required by
+            // AudioProcessor, instead of a prefix of stale data.
+            input.position(inputPosition);
+            input.compact();
             output.flip();
             return;
         }
