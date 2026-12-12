@@ -41,7 +41,7 @@ jobs:
       - name: Keep installable APK
         uses: actions/upload-artifact@v4
         with:
-          name: MeeTube-Voice-Beta-1
+          name: MeeTube-Voice-Beta-2
           path: mobile/build/outputs/apk/stmobile/debug/*.apk
           if-no-files-found: error
           retention-days: 14

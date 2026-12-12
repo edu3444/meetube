@@ -37,6 +37,9 @@ public final class VoiceProcessor extends BaseAudioProcessor {
     }
 
     @Override public void queueInput(ByteBuffer input) {
+        int inputPosition = input.position();
+        int inputLimit = input.limit();
+        int inputSize = input.remaining();
         VoiceTranslation.Session session = VoiceTranslation.session(owner);
         if (session != last) {
             last = session;
@@ -48,7 +51,28 @@ public final class VoiceProcessor extends BaseAudioProcessor {
             session.captured = true;
             pcm.accept(input);
         }
-        ByteBuffer output = replaceOutputBuffer(input.remaining()).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer output = replaceOutputBuffer(inputSize).order(ByteOrder.LITTLE_ENDIAN);
+        // BaseAudioProcessor may reuse the upstream buffer as its output buffer.
+        // Handle that case in place: ByteBuffer.put(input) rejects self-copy.
+        if (output == input) {
+            input.limit(inputLimit);
+            input.position(inputPosition);
+            if (session != null && session.speaking) {
+                input.order(ByteOrder.LITTLE_ENDIAN);
+                if (inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT) {
+                    for (int i = inputPosition; i + 4 <= inputLimit; i += 4) {
+                        input.putFloat(i, input.getFloat(i) * .15f);
+                    }
+                } else {
+                    for (int i = inputPosition; i + 2 <= inputLimit; i += 2) {
+                        input.putShort(i, (short) (input.getShort(i) * .15f));
+                    }
+                }
+            }
+            input.position(inputLimit);
+            output.flip();
+            return;
+        }
         if (session == null || !session.speaking) {
             output.put(input);
         } else {
