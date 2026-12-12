@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.OkHttpClient;
@@ -22,11 +23,11 @@ import okio.ByteString;
 
 /**
  * Continuous bidirectional audio-to-audio WebSocket client for expressive live dubbing:
- * - Gemini Live API (BidiGenerateContent, v1alpha affective dialog + v1beta fallback,
+ * - Gemini Live API (BidiGenerateContent, v1alpha affective dialog + v1beta fallbacks,
  *   sliding-window context compression, session resumption & seamless goAway reconnect)
  * - xAI Grok Voice Realtime API (wss://api.x.ai/v1/realtime, PCM 16kHz in / 24kHz out)
  *
- * All socket operations execute off the UI thread (zero NetworkOnMainThreadException).
+ * All socket operations execute off the UI thread and safely ignore callbacks after close().
  */
 final class VoiceLiveClient {
     private static final String TAG = "VoiceTranslation";
@@ -70,6 +71,7 @@ final class VoiceLiveClient {
     private volatile String resolvedModel = "";
     private String resumptionHandle = "";
     private int geminiTier; // 0 = v1alpha+affective, 1 = v1beta+full, 2 = v1beta+minimal
+    private boolean triedAutoFallback;
     private int reconnectAttempts;
     private int connectionGen;
     private boolean grokResponseInFlight;
@@ -87,13 +89,22 @@ final class VoiceLiveClient {
                 .build();
     }
 
+    private void post(Runnable task) {
+        if (closed || executor.isShutdown()) return;
+        try {
+            executor.execute(task);
+        } catch (RejectedExecutionException ignored) {
+            // Safe when close() raced with an OkHttp WebSocket callback or audio frame.
+        }
+    }
+
     void start() {
-        executor.execute(() -> connectInternal(false));
+        post(() -> connectInternal(false));
     }
 
     void pauseAndDisconnectIdle() {
         paused = true;
-        executor.execute(() -> {
+        post(() -> {
             pendingMessages.clear();
             grokHasBufferedAudio = false;
             grokPendingCommit = false;
@@ -104,7 +115,7 @@ final class VoiceLiveClient {
 
     void resumeIfNeeded() {
         paused = false;
-        executor.execute(() -> {
+        post(() -> {
             if (!closed && socket == null) {
                 reconnectAttempts = 0;
                 connectInternal(false);
@@ -113,7 +124,7 @@ final class VoiceLiveClient {
     }
 
     void onSeek() {
-        executor.execute(() -> {
+        post(() -> {
             pendingMessages.clear();
             grokHasBufferedAudio = false;
             grokPendingCommit = false;
@@ -129,7 +140,7 @@ final class VoiceLiveClient {
 
     void onTurnStart() {
         if (closed || paused) return;
-        executor.execute(() -> {
+        post(() -> {
             if (closed || paused) return;
             if ("Gemini".equals(config.provider)) {
                 if (geminiTier < 2) {
@@ -141,7 +152,7 @@ final class VoiceLiveClient {
 
     void onAudioFrame(byte[] pcm16k) {
         if (closed || paused || pcm16k == null || pcm16k.length == 0) return;
-        executor.execute(() -> {
+        post(() -> {
             if (closed || paused) return;
             try {
                 String b64 = Base64.encodeToString(pcm16k, Base64.NO_WRAP);
@@ -164,7 +175,7 @@ final class VoiceLiveClient {
 
     void onTurnEnd() {
         if (closed || paused) return;
-        executor.execute(() -> {
+        post(() -> {
             if (closed || paused) return;
             if ("Gemini".equals(config.provider)) {
                 if (geminiTier < 2) {
@@ -188,6 +199,7 @@ final class VoiceLiveClient {
         synchronized (this) {
             ws = socket;
             socket = null;
+            setupReady = false;
         }
         CLEANUP.execute(() -> {
             try { if (ws != null) ws.close(1000, "stopped"); } catch (Throwable ignored) {}
@@ -349,7 +361,7 @@ final class VoiceLiveClient {
         Listener(int gen) { this.gen = gen; }
 
         @Override public void onOpen(WebSocket ws, Response response) {
-            executor.execute(() -> {
+            post(() -> {
                 if (closed || gen != connectionGen) return;
                 try {
                     if ("Gemini".equals(config.provider)) {
@@ -364,26 +376,27 @@ final class VoiceLiveClient {
         }
 
         @Override public void onMessage(WebSocket ws, String text) {
-            executor.execute(() -> handleTextMessage(gen, text));
+            post(() -> handleTextMessage(gen, text));
         }
 
         @Override public void onMessage(WebSocket ws, ByteString bytes) {
             // Gemini BidiGenerateContent commonly delivers JSON server messages in binary UTF-8 frames!
             final String text = bytes.utf8();
-            executor.execute(() -> handleTextMessage(gen, text));
+            post(() -> handleTextMessage(gen, text));
         }
 
         @Override public void onClosing(WebSocket ws, int code, String reason) {
-            ws.close(1000, null);
+            ws.close(code >= 1000 && code < 5000 ? code : 1000, null);
         }
 
         @Override public void onClosed(WebSocket ws, int code, String reason) {
-            executor.execute(() -> handleDisconnect(gen, code, reason, null));
+            post(() -> handleDisconnect(gen, code, reason, null));
         }
 
         @Override public void onFailure(WebSocket ws, Throwable t, Response response) {
             final int httpCode = response != null ? response.code() : 0;
-            executor.execute(() -> handleDisconnect(gen, httpCode, t != null ? t.getClass().getSimpleName() : "", t));
+            final String note = t != null ? t.getClass().getSimpleName() : "";
+            post(() -> handleDisconnect(gen, httpCode, note, t));
         }
     }
 
@@ -491,7 +504,6 @@ final class VoiceLiveClient {
                     || "model_not_found".equalsIgnoreCase(errCode) || "insufficient_quota".equalsIgnoreCase(errCode)) {
                 callback.onFatalError("API Grok Realtime (" + errCode + "). Revisa tu clave, saldo o modelo.");
             } else {
-                // Recover from benign turn errors (e.g. empty buffer commit) without stopping dubbing.
                 grokResponseInFlight = false;
             }
         }
@@ -502,9 +514,11 @@ final class VoiceLiveClient {
         synchronized (this) { socket = null; }
         boolean wasReady = setupReady;
         setupReady = false;
-        Log.w(TAG, "WS disconnected: provider=" + config.provider + " code=" + code + " wasReady=" + wasReady);
+        String safeReason = sanitizeCloseReason(reason);
+        Log.e(TAG, "WS disconnected: provider=" + config.provider + " model=" + resolvedModel
+                + " tier=" + geminiTier + " code=" + code + " wasReady=" + wasReady
+                + (safeReason.isEmpty() ? "" : " reason=" + safeReason));
 
-        // Fatal HTTP handshake auth/quota codes
         if (code == 401 || code == 403) {
             callback.onFatalError("API " + config.provider + " (HTTP " + code
                     + "): clave API inválida o sin permisos para voz en vivo.");
@@ -521,32 +535,48 @@ final class VoiceLiveClient {
         }
 
         // Before setupComplete on Gemini: step down tier (v1alpha affective -> v1beta -> minimal)
-        // or auto-discover a valid bidiGenerateContent model on 1008.
+        // and if a custom model fails 1008, try auto-discovering the account's live model once.
         if ("Gemini".equals(config.provider) && !wasReady) {
-            if (code == 1007 && geminiTier < 2) {
+            if ((code == 1007 || code == 1008) && geminiTier < 2) {
                 geminiTier++;
                 Log.i(TAG, "Gemini Live stepping down to tier " + geminiTier);
                 connectInternal(true);
                 return;
             }
+            if (code == 1008 && !triedAutoFallback) {
+                triedAutoFallback = true;
+                try {
+                    VoiceProvider discovery = new VoiceProvider(config);
+                    String autoModel;
+                    try {
+                        autoModel = discovery.resolveBestGeminiLiveModel();
+                    } finally {
+                        discovery.close();
+                    }
+                    if (!autoModel.equals(resolvedModel)) {
+                        resolvedModel = autoModel;
+                        geminiTier = 0;
+                        connectInternal(true);
+                        return;
+                    }
+                } catch (Exception ignored) {}
+            }
             if (code == 1008) {
-                if (geminiTier == 0) {
-                    geminiTier = 1;
-                    connectInternal(true);
-                    return;
-                }
                 callback.onFatalError("Modelo Gemini '" + resolvedModel
-                        + "' no admite audio en vivo o falta permiso (WS 1008). Elige 'Automático' o pulsa 'Cargar modelos'.");
+                        + "' no admite audio en vivo o falta permiso (WS 1008"
+                        + (safeReason.isEmpty() ? "" : ": " + safeReason)
+                        + "). Prueba 'Automático' o el modo Clásico.");
                 return;
             }
             if (code == 1007) {
                 callback.onFatalError("Modelo Gemini '" + resolvedModel
-                        + "' rechazó la configuración de audio en vivo (WS 1007). Prueba otro modelo o el modo Clásico.");
+                        + "' rechazó la configuración de audio en vivo (WS 1007"
+                        + (safeReason.isEmpty() ? "" : ": " + safeReason)
+                        + "). Prueba otro modelo o el modo Clásico.");
                 return;
             }
         }
 
-        // Seamless automatic reconnect so long videos translate from start to finish!
         if (reconnectAttempts >= MAX_RECONNECTS) {
             callback.onFatalError("Se perdió la conexión de voz en vivo con " + config.provider
                     + (code > 0 ? " (" + code + ")" : "") + ". Vuelve a activarla.");
@@ -558,9 +588,16 @@ final class VoiceLiveClient {
         CLEANUP.execute(() -> {
             try { Thread.sleep(delayMs); } catch (InterruptedException ignored) { return; }
             if (!closed && !paused) {
-                executor.execute(() -> connectInternal(true));
+                post(() -> connectInternal(true));
             }
         });
+    }
+
+    private static String sanitizeCloseReason(String raw) {
+        if (raw == null) return "";
+        String cleaned = raw.replaceAll("[^A-Za-z0-9 .,:/_()_-]", "").trim();
+        if (cleaned.length() > 110) cleaned = cleaned.substring(0, 110);
+        return cleaned;
     }
 
     static int parseSampleRate(String mimeType, int fallback) {

@@ -104,6 +104,24 @@ public class VoiceProviderTest {
         assertEquals(24000, VoiceLiveClient.parseSampleRate("audio/pcm;rate=24000", 16000));
     }
 
+    @Test public void liveClientIgnoresCallbacksAndFramesAfterCloseWithoutThrowing() {
+        VoiceLiveClient live = new VoiceLiveClient(new VoiceConfig(), new VoiceLiveClient.Callback() {
+            @Override public void onConnected(String resolvedModel) {}
+            @Override public void onAudioOutput(byte[] pcm, int sampleRate) {}
+            @Override public void onTurnCompleted() {}
+            @Override public void onReconnecting(String reason) {}
+            @Override public void onFatalError(String message) {}
+        });
+        live.close();
+        // Must never throw RejectedExecutionException when OkHttp or audio callbacks race with close().
+        live.onTurnStart();
+        live.onAudioFrame(new byte[] {1, 2, 3, 4});
+        live.onTurnEnd();
+        live.onSeek();
+        live.pauseAndDisconnectIdle();
+        live.resumeIfNeeded();
+    }
+
     @Test public void testConnectionUsesTextOnlyEndpoint() throws Exception {
         VoiceConfig config = new VoiceConfig(); config.geminiKey = "test-key";
         List<Request> requests = new ArrayList<>();
