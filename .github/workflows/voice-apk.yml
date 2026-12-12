@@ -30,7 +30,9 @@ jobs:
           javac -d build/voice-tests mobile/src/stmobile/java/com/newtube/mobile/voice/VoicePcm.java tools/voice-tests/VoicePcmTest.java
           java -cp build/voice-tests com.newtube.mobile.voice.VoicePcmTest
       - name: Install Android platform
-        run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0' 'ndk;21.0.6113669'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          packages: 'platform-tools platforms;android-37 build-tools;37.0.0 ndk;21.0.6113669'
       - name: Build and verify voice module
         run: |
           chmod +x gradlew
