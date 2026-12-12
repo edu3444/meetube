@@ -51,6 +51,26 @@ public final class VoicePcmTest {
                 "final partial segment is not lost");
         pcm.finish();
         check(chunks.size() == 1, "end-of-stream emits once");
+
+        // Verify continuous VoiceStreamPcm captures whispers (amplitude 25) and paces turns.
+        List<String> streamEvents = new ArrayList<>();
+        VoiceStreamPcm stream = new VoiceStreamPcm(16000, 1, false, new VoiceStreamPcm.Listener() {
+            @Override public void onTurnStart() { streamEvents.add("START"); }
+            @Override public void onAudioFrame(byte[] pcm16k, int avgAbs) {
+                check(pcm16k.length <= VoiceStreamPcm.FRAME_BYTES, "bounded 200ms frame");
+                streamEvents.add("FRAME");
+            }
+            @Override public void onTurnEnd() { streamEvents.add("END"); }
+        });
+        stream.accept(ByteBuffer.allocate(16000 * 1 * 2));
+        check(streamEvents.isEmpty(), "silence does not trigger stream turn");
+        ByteBuffer whisper = ByteBuffer.allocate(16000 * 4 * 2).order(ByteOrder.LITTLE_ENDIAN);
+        while (whisper.hasRemaining()) whisper.putShort((short) 25);
+        whisper.flip();
+        stream.accept(whisper);
+        check(streamEvents.contains("START"), "whisper starts live turn");
+        check(streamEvents.contains("END"), "continuous speech auto-closes window without stalling");
+
         System.out.println("VoicePcmTest: all checks passed");
     }
     private static void check(boolean value, String message) {

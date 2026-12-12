@@ -25,7 +25,7 @@ public class VoiceSessionTest {
     }
 
     @Test public void endOfVideoWaitsForDeliveryAlreadyQueuedOnMainThread() throws Exception {
-        VoiceTranslation.Session session = session();
+        VoiceTranslation.Session session = session(VoiceConfig.MODE_CLASSIC);
         session.pending.set(1);
         session.queueDelivery("");
         session.onPlaybackStateChanged(Player.STATE_ENDED);
@@ -37,7 +37,7 @@ public class VoiceSessionTest {
     }
 
     @Test public void bufferingPausesCaptureWithoutKillingSessionAndResumesOnReady() throws Exception {
-        VoiceTranslation.Session session = session();
+        VoiceTranslation.Session session = session(VoiceConfig.MODE_LIVE);
         session.onPlaybackStateChanged(Player.STATE_BUFFERING);
         assertTrue(session.active);
         assertTrue(session.buffering);
@@ -47,15 +47,19 @@ public class VoiceSessionTest {
         assertFalse(session.buffering);
     }
 
-    @Test public void pauseImmediatelyInvalidatesAudioAndPendingReplies() throws Exception {
-        VoiceTranslation.Session session = session();
+    @Test public void pauseSuspendsCaptureAndResumesAutomaticallyOnPlay() throws Exception {
+        VoiceTranslation.Session session = session(VoiceConfig.MODE_LIVE);
+        session.ready = true;
         session.onPlayWhenReadyChanged(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST);
-        assertFalse(session.active);
-        assertNull(VoiceTranslation.session(session.owner));
+        assertTrue("session stays alive across pause for whole-video dubbing", session.active);
+        assertTrue(session.paused);
+        session.onPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST);
+        assertTrue(session.active);
+        assertFalse(session.paused);
     }
 
     @Test public void seekAdvancesEpochToDropStaleAudioWithoutStoppingSession() throws Exception {
-        VoiceTranslation.Session session = session();
+        VoiceTranslation.Session session = session(VoiceConfig.MODE_LIVE);
         int before = session.epoch.get();
         session.onPositionDiscontinuity(null, null, Player.DISCONTINUITY_REASON_SEEK);
         assertTrue(session.active);
@@ -63,12 +67,12 @@ public class VoiceSessionTest {
     }
 
     @Test public void autoTransitionStopsSessionForNextVideo() throws Exception {
-        VoiceTranslation.Session session = session();
+        VoiceTranslation.Session session = session(VoiceConfig.MODE_LIVE);
         session.onPositionDiscontinuity(null, null, Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
         assertFalse(session.active);
     }
 
-    private static VoiceTranslation.Session session() throws Exception {
+    private static VoiceTranslation.Session session(String mode) throws Exception {
         Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
         Player player = (Player) Proxy.newProxyInstance(Player.class.getClassLoader(), new Class<?>[] {Player.class},
                 (proxy, method, args) -> {
@@ -78,7 +82,9 @@ public class VoiceSessionTest {
                     if (method.getName().equals("hashCode")) return System.identityHashCode(proxy);
                     return null;
                 });
-        VoiceTranslation.Session session = new VoiceTranslation.Session(activity, player, new VoiceConfig());
+        VoiceConfig config = new VoiceConfig();
+        config.mode = mode;
+        VoiceTranslation.Session session = new VoiceTranslation.Session(activity, player, config);
         java.lang.reflect.Field current = VoiceTranslation.class.getDeclaredField("current");
         current.setAccessible(true); current.set(null, session);
         return session;

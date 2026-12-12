@@ -36,10 +36,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Experimental voice-over: only decoded player audio is sent; never captions or microphone. */
+/**
+ * Experimental voice-over: only decoded player audio is sent; never captions or microphone.
+ * Supports continuous native audio-to-audio streaming (adapting to whispers, tone & emotion)
+ * via Gemini Live / Grok Realtime, plus classic REST + Android TTS fallback.
+ */
 public final class VoiceTranslation {
     private static final String TAG = "VoiceTranslation";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final long IDLE_PAUSE_DISCONNECT_MS = 25_000L;
+
     private static volatile Session current;
     private static volatile String lastStatus = "";
     private static volatile boolean lastStatusIsError;
@@ -55,7 +61,9 @@ public final class VoiceTranslation {
     public static String menuSummary() {
         Session session = current;
         if (session != null && session.active) {
-            return "Activa · " + session.config.provider + " (" + session.config.language + ")";
+            String tag = session.isLiveMode() ? "En vivo" : "Clásico";
+            return (session.paused ? "En pausa · " : "Activa (" + tag + ") · ")
+                    + session.config.provider + " (" + session.config.language + ")";
         }
         if (lastStatusIsError && !lastStatus.isEmpty()) {
             return "Error · tocar para ver";
@@ -83,11 +91,18 @@ public final class VoiceTranslation {
         VoiceConfig config = VoiceConfig.load(owner);
         Session activeSession = current;
         StringBuilder message = new StringBuilder();
-        message.append("Traduce el audio real del vídeo por fragmentos (con unos segundos de retraso) ")
-                .append("usando la voz de Android.\n\n")
-                .append("Proveedor: ").append(config.provider)
-                .append("\nModelo: ").append(config.activeModel())
+        if (config.isLiveMode()) {
+            message.append("Doblaje continuo en tiempo real con audio nativo: se adapta a susurros, tono y emoción durante todo el vídeo.\n\n");
+        } else {
+            message.append("Traducción por fragmentos usando la voz de Android.\n\n");
+        }
+        message.append("Modo: ").append(config.isLiveMode() ? "Voz en vivo expresiva" : "Clásico (voz Android)")
+                .append("\nProveedor: ").append(config.provider)
+                .append("\nModelo: ").append(config.activeModelDisplay())
                 .append("\nIdioma: ").append(VoiceConfig.languageDisplayName(config.language));
+        if (config.isLiveMode()) {
+            message.append("\nVoz: ").append(config.activeVoice());
+        }
         if (activeSession != null && activeSession.active) {
             message.append("\n\nEstado: ").append(activeSession.statusLine());
         } else if (!lastStatus.isEmpty()) {
@@ -116,7 +131,8 @@ public final class VoiceTranslation {
             player.play();
         }
         stop();
-        setStatus("Iniciando " + config.provider + " (" + config.activeModel() + ")…", false);
+        setStatus("Iniciando " + (config.isLiveMode() ? "voz en vivo " : "")
+                + config.provider + " (" + config.activeModelDisplay() + ")…", false);
         Session session = new Session(owner, player, config.copy());
         current = session;
         session.start();
@@ -137,10 +153,22 @@ public final class VoiceTranslation {
         form.addView(statusView);
 
         TextView notice = new TextView(owner);
-        notice.setText("Al activar, el audio se envía al proveedor elegido y puede consumir saldo de tu API. "
+        notice.setText("Al activar, el audio del vídeo se envía al proveedor elegido y puede consumir saldo de tu API. "
                 + "Las claves se guardan solo en esta app, fuera de las copias de seguridad.");
         notice.setPadding(0, 0, 0, pad / 2);
         form.addView(notice);
+
+        // Mode selector
+        form.addView(label(owner, "Modo de traducción"));
+        Spinner modeSpinner = new Spinner(owner);
+        modeSpinner.setContentDescription("Modo de traducción");
+        modeSpinner.setAdapter(new ArrayAdapter<>(owner, android.R.layout.simple_spinner_dropdown_item,
+                new String[] {
+                        "Voz en vivo expresiva (susurros y tono real)",
+                        "Clásico por fragmentos (voz Android)"
+                }));
+        modeSpinner.setSelection(config.isLiveMode() ? 0 : 1);
+        form.addView(modeSpinner);
 
         // Provider selector
         form.addView(label(owner, "Proveedor de traducción"));
@@ -174,69 +202,140 @@ public final class VoiceTranslation {
         form.addView(customLanguage);
         languageSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                boolean isCustom = pos == langLabels.size() - 1;
-                customLanguage.setVisibility(isCustom ? View.VISIBLE : View.GONE);
+                customLanguage.setVisibility(pos == langLabels.size() - 1 ? View.VISIBLE : View.GONE);
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
 
-        // Gemini section
+        // --- Gemini Section ---
         LinearLayout geminiSection = new LinearLayout(owner);
         geminiSection.setOrientation(LinearLayout.VERTICAL);
         EditText geminiKey = field(geminiSection, "Clave API Gemini", config.geminiKey, true);
-        geminiSection.addView(label(owner, "Modelo Gemini"));
-        List<String> geminiModels = buildModelOptions(VoiceConfig.GEMINI_MODELS, config.geminiModel);
-        ArrayAdapter<String> geminiAdapter = new ArrayAdapter<>(owner,
-                android.R.layout.simple_spinner_dropdown_item, geminiModels);
-        Spinner geminiModelSpinner = new Spinner(owner);
-        geminiModelSpinner.setContentDescription("Modelo Gemini");
-        geminiModelSpinner.setAdapter(geminiAdapter);
-        EditText customGeminiModel = fieldInput(owner, "Nombre del modelo Gemini", config.geminiModel, false);
-        selectModelInSpinner(geminiModelSpinner, geminiModels, customGeminiModel, config.geminiModel);
-        geminiSection.addView(geminiModelSpinner);
-        geminiSection.addView(customGeminiModel);
+
+        // Gemini Live sub-section
+        LinearLayout geminiLiveBox = new LinearLayout(owner);
+        geminiLiveBox.setOrientation(LinearLayout.VERTICAL);
+        geminiLiveBox.addView(label(owner, "Modelo Gemini en vivo (audio nativo)"));
+        List<String> geminiLiveModelIds = buildModelIds(VoiceConfig.GEMINI_LIVE_MODELS, config.geminiLiveModel);
+        List<String> geminiLiveModelLabels = buildModelLabels(geminiLiveModelIds);
+        ArrayAdapter<String> geminiLiveAdapter = new ArrayAdapter<>(owner,
+                android.R.layout.simple_spinner_dropdown_item, geminiLiveModelLabels);
+        Spinner geminiLiveSpinner = new Spinner(owner);
+        geminiLiveSpinner.setContentDescription("Modelo Gemini en vivo");
+        geminiLiveSpinner.setAdapter(geminiLiveAdapter);
+        EditText customGeminiLiveModel = fieldInput(owner, "Nombre del modelo Gemini en vivo",
+                VoiceConfig.AUTO_MODEL.equals(config.geminiLiveModel) ? "" : config.geminiLiveModel, false);
+        selectModelById(geminiLiveSpinner, geminiLiveModelIds, customGeminiLiveModel, config.geminiLiveModel);
+        bindCustomToggle(geminiLiveSpinner, geminiLiveModelIds, customGeminiLiveModel);
+        geminiLiveBox.addView(geminiLiveSpinner);
+        geminiLiveBox.addView(customGeminiLiveModel);
+
+        geminiLiveBox.addView(label(owner, "Voz expresiva Gemini"));
+        Spinner geminiVoiceSpinner = new Spinner(owner);
+        geminiVoiceSpinner.setContentDescription("Voz expresiva Gemini");
+        geminiVoiceSpinner.setAdapter(new ArrayAdapter<>(owner,
+                android.R.layout.simple_spinner_dropdown_item, voiceLabels(VoiceConfig.GEMINI_VOICES)));
+        geminiVoiceSpinner.setSelection(VoiceConfig.voiceIndex(VoiceConfig.GEMINI_VOICES, config.geminiVoice));
+        geminiLiveBox.addView(geminiVoiceSpinner);
+        geminiSection.addView(geminiLiveBox);
+
+        // Gemini Classic sub-section
+        LinearLayout geminiClassicBox = new LinearLayout(owner);
+        geminiClassicBox.setOrientation(LinearLayout.VERTICAL);
+        geminiClassicBox.addView(label(owner, "Modelo Gemini (modo clásico)"));
+        List<String> geminiClassicIds = buildModelIds(VoiceConfig.GEMINI_MODELS, config.geminiModel);
+        List<String> geminiClassicLabels = buildModelLabels(geminiClassicIds);
+        ArrayAdapter<String> geminiClassicAdapter = new ArrayAdapter<>(owner,
+                android.R.layout.simple_spinner_dropdown_item, geminiClassicLabels);
+        Spinner geminiClassicSpinner = new Spinner(owner);
+        geminiClassicSpinner.setContentDescription("Modelo Gemini");
+        geminiClassicSpinner.setAdapter(geminiClassicAdapter);
+        EditText customGeminiClassicModel = fieldInput(owner, "Nombre del modelo Gemini", config.geminiModel, false);
+        selectModelById(geminiClassicSpinner, geminiClassicIds, customGeminiClassicModel, config.geminiModel);
+        bindCustomToggle(geminiClassicSpinner, geminiClassicIds, customGeminiClassicModel);
+        geminiClassicBox.addView(geminiClassicSpinner);
+        geminiClassicBox.addView(customGeminiClassicModel);
+        geminiSection.addView(geminiClassicBox);
+
         Button loadGeminiModelsBtn = new Button(owner);
         loadGeminiModelsBtn.setText("Cargar modelos de mi API Gemini");
         geminiSection.addView(loadGeminiModelsBtn);
         form.addView(geminiSection);
 
-        // Grok section
+        // --- Grok Section ---
         LinearLayout grokSection = new LinearLayout(owner);
         grokSection.setOrientation(LinearLayout.VERTICAL);
         EditText grokKey = field(grokSection, "Clave API Grok / xAI", config.grokKey, true);
-        grokSection.addView(label(owner, "Modelo Grok (traducción)"));
-        List<String> grokModels = buildModelOptions(VoiceConfig.GROK_MODELS, config.grokModel);
-        ArrayAdapter<String> grokAdapter = new ArrayAdapter<>(owner,
-                android.R.layout.simple_spinner_dropdown_item, grokModels);
-        Spinner grokModelSpinner = new Spinner(owner);
-        grokModelSpinner.setContentDescription("Modelo Grok");
-        grokModelSpinner.setAdapter(grokAdapter);
-        EditText customGrokModel = fieldInput(owner, "Nombre del modelo Grok", config.grokModel, false);
-        selectModelInSpinner(grokModelSpinner, grokModels, customGrokModel, config.grokModel);
-        grokSection.addView(grokModelSpinner);
-        grokSection.addView(customGrokModel);
+
+        // Grok Live sub-section
+        LinearLayout grokLiveBox = new LinearLayout(owner);
+        grokLiveBox.setOrientation(LinearLayout.VERTICAL);
+        grokLiveBox.addView(label(owner, "Modelo Grok en vivo (audio nativo)"));
+        List<String> grokLiveModelIds = buildModelIds(VoiceConfig.GROK_LIVE_MODELS, config.grokLiveModel);
+        List<String> grokLiveModelLabels = buildModelLabels(grokLiveModelIds);
+        ArrayAdapter<String> grokLiveAdapter = new ArrayAdapter<>(owner,
+                android.R.layout.simple_spinner_dropdown_item, grokLiveModelLabels);
+        Spinner grokLiveSpinner = new Spinner(owner);
+        grokLiveSpinner.setContentDescription("Modelo Grok en vivo");
+        grokLiveSpinner.setAdapter(grokLiveAdapter);
+        EditText customGrokLiveModel = fieldInput(owner, "Nombre del modelo Grok en vivo", config.grokLiveModel, false);
+        selectModelById(grokLiveSpinner, grokLiveModelIds, customGrokLiveModel, config.grokLiveModel);
+        bindCustomToggle(grokLiveSpinner, grokLiveModelIds, customGrokLiveModel);
+        grokLiveBox.addView(grokLiveSpinner);
+        grokLiveBox.addView(customGrokLiveModel);
+
+        grokLiveBox.addView(label(owner, "Voz expresiva Grok"));
+        Spinner grokVoiceSpinner = new Spinner(owner);
+        grokVoiceSpinner.setContentDescription("Voz expresiva Grok");
+        grokVoiceSpinner.setAdapter(new ArrayAdapter<>(owner,
+                android.R.layout.simple_spinner_dropdown_item, voiceLabels(VoiceConfig.GROK_VOICES)));
+        grokVoiceSpinner.setSelection(VoiceConfig.voiceIndex(VoiceConfig.GROK_VOICES, config.grokVoice));
+        grokLiveBox.addView(grokVoiceSpinner);
+        grokSection.addView(grokLiveBox);
+
+        // Grok Classic sub-section
+        LinearLayout grokClassicBox = new LinearLayout(owner);
+        grokClassicBox.setOrientation(LinearLayout.VERTICAL);
+        grokClassicBox.addView(label(owner, "Modelo Grok (modo clásico)"));
+        List<String> grokClassicIds = buildModelIds(VoiceConfig.GROK_MODELS, config.grokModel);
+        List<String> grokClassicLabels = buildModelLabels(grokClassicIds);
+        ArrayAdapter<String> grokClassicAdapter = new ArrayAdapter<>(owner,
+                android.R.layout.simple_spinner_dropdown_item, grokClassicLabels);
+        Spinner grokClassicSpinner = new Spinner(owner);
+        grokClassicSpinner.setContentDescription("Modelo Grok");
+        grokClassicSpinner.setAdapter(grokClassicAdapter);
+        EditText customGrokClassicModel = fieldInput(owner, "Nombre del modelo Grok", config.grokModel, false);
+        selectModelById(grokClassicSpinner, grokClassicIds, customGrokClassicModel, config.grokModel);
+        bindCustomToggle(grokClassicSpinner, grokClassicIds, customGrokClassicModel);
+        grokClassicBox.addView(grokClassicSpinner);
+        grokClassicBox.addView(customGrokClassicModel);
+        grokSection.addView(grokClassicBox);
+
         Button loadGrokModelsBtn = new Button(owner);
         loadGrokModelsBtn.setText("Cargar modelos de mi API Grok");
         grokSection.addView(loadGrokModelsBtn);
         form.addView(grokSection);
 
-        Runnable syncProviderSections = () -> {
+        Runnable syncVisibility = () -> {
+            boolean isLive = modeSpinner.getSelectedItemPosition() == 0;
             boolean isGemini = "Gemini".equals(providerSpinner.getSelectedItem());
             geminiSection.setVisibility(isGemini ? View.VISIBLE : View.GONE);
             grokSection.setVisibility(isGemini ? View.GONE : View.VISIBLE);
+            geminiLiveBox.setVisibility(isLive ? View.VISIBLE : View.GONE);
+            geminiClassicBox.setVisibility(isLive ? View.GONE : View.VISIBLE);
+            grokLiveBox.setVisibility(isLive ? View.VISIBLE : View.GONE);
+            grokClassicBox.setVisibility(isLive ? View.GONE : View.VISIBLE);
         };
-        syncProviderSections.run();
-        providerSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+        syncVisibility.run();
+        AdapterView.OnItemSelectedListener visibilityListener = new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                syncProviderSections.run();
+                syncVisibility.run();
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
-        });
+        };
+        modeSpinner.setOnItemSelectedListener(visibilityListener);
+        providerSpinner.setOnItemSelectedListener(visibilityListener);
 
-        bindCustomModelToggle(geminiModelSpinner, geminiModels, customGeminiModel);
-        bindCustomModelToggle(grokModelSpinner, grokModels, customGrokModel);
-
-        // Diagnostic test button
         Button testButton = new Button(owner);
         testButton.setText("Probar API y voz");
         form.addView(testButton);
@@ -263,9 +362,9 @@ public final class VoiceTranslation {
             dialogExecutor.shutdownNow();
         });
 
-        // Helper to read current form values into a VoiceConfig
         java.util.function.Supplier<VoiceConfig> readForm = () -> {
             VoiceConfig next = new VoiceConfig();
+            next.mode = modeSpinner.getSelectedItemPosition() == 0 ? VoiceConfig.MODE_LIVE : VoiceConfig.MODE_CLASSIC;
             next.provider = providerSpinner.getSelectedItem().toString();
             int langPos = languageSpinner.getSelectedItemPosition();
             if (langPos >= 0 && langPos < VoiceConfig.LANGUAGES.length) {
@@ -275,8 +374,14 @@ public final class VoiceTranslation {
             }
             next.geminiKey = geminiKey.getText().toString().trim();
             next.grokKey = grokKey.getText().toString().trim();
-            next.geminiModel = readSelectedModel(geminiModelSpinner, geminiModels, customGeminiModel);
-            next.grokModel = readSelectedModel(grokModelSpinner, grokModels, customGrokModel);
+            next.geminiLiveModel = readSelectedModelId(geminiLiveSpinner, geminiLiveModelIds, customGeminiLiveModel);
+            next.grokLiveModel = readSelectedModelId(grokLiveSpinner, grokLiveModelIds, customGrokLiveModel);
+            next.geminiModel = readSelectedModelId(geminiClassicSpinner, geminiClassicIds, customGeminiClassicModel);
+            next.grokModel = readSelectedModelId(grokClassicSpinner, grokClassicIds, customGrokClassicModel);
+            int gVoice = Math.max(0, Math.min(VoiceConfig.GEMINI_VOICES.length - 1, geminiVoiceSpinner.getSelectedItemPosition()));
+            int xVoice = Math.max(0, Math.min(VoiceConfig.GROK_VOICES.length - 1, grokVoiceSpinner.getSelectedItemPosition()));
+            next.geminiVoice = VoiceConfig.GEMINI_VOICES[gVoice][0];
+            next.grokVoice = VoiceConfig.GROK_VOICES[xVoice][0];
             return next;
         };
 
@@ -284,40 +389,69 @@ public final class VoiceTranslation {
             boolean forGemini = button == loadGeminiModelsBtn;
             VoiceConfig currentForm = readForm.get();
             currentForm.provider = forGemini ? "Gemini" : "Grok";
+            boolean liveMode = currentForm.isLiveMode();
             String key = forGemini ? currentForm.geminiKey : currentForm.grokKey;
             if (key.isEmpty()) {
                 (forGemini ? geminiKey : grokKey).setError("Introduce tu clave API primero");
                 return;
             }
-            updateStatusBanner(statusView, "Cargando modelos desde " + currentForm.provider + "…", false);
+            updateStatusBanner(statusView, "Cargando modelos " + (liveMode ? "en vivo " : "")
+                    + "desde " + currentForm.provider + "…", false);
             button.setEnabled(false);
             dialogExecutor.execute(() -> {
                 VoiceProvider helper = new VoiceProvider(currentForm);
                 VoiceProvider prev = activeHelperProvider.getAndSet(helper);
                 if (prev != null) prev.close();
                 try {
-                    List<String> fetched = helper.listModels();
+                    List<String> fetched = liveMode ? helper.listLiveModels() : helper.listModels();
                     MAIN.post(() -> {
                         if (!dialogOpen.get()) return;
                         button.setEnabled(true);
                         if (fetched.isEmpty()) {
-                            updateStatusBanner(statusView, "No se encontraron modelos compatibles en " + currentForm.provider, true);
+                            updateStatusBanner(statusView,
+                                    "No se encontraron modelos " + (liveMode ? "de audio en vivo " : "compatibles ")
+                                            + "en " + currentForm.provider + ". Prueba el otro modo.", true);
                             return;
                         }
-                        List<String> targetList = forGemini ? geminiModels : grokModels;
-                        ArrayAdapter<String> targetAdapter = forGemini ? geminiAdapter : grokAdapter;
-                        Spinner targetSpinner = forGemini ? geminiModelSpinner : grokModelSpinner;
-                        EditText targetCustom = forGemini ? customGeminiModel : customGrokModel;
-                        String preferred = forGemini ? currentForm.geminiModel : currentForm.grokModel;
-                        targetList.clear();
-                        targetList.addAll(fetched);
-                        targetList.add(VoiceConfig.CUSTOM_OPTION);
+                        List<String> targetIds;
+                        List<String> targetLabels;
+                        ArrayAdapter<String> targetAdapter;
+                        Spinner targetSpinner;
+                        EditText targetCustom;
+                        String preferred;
+                        if (forGemini && liveMode) {
+                            targetIds = geminiLiveModelIds; targetLabels = geminiLiveModelLabels;
+                            targetAdapter = geminiLiveAdapter; targetSpinner = geminiLiveSpinner;
+                            targetCustom = customGeminiLiveModel; preferred = currentForm.geminiLiveModel;
+                        } else if (forGemini) {
+                            targetIds = geminiClassicIds; targetLabels = geminiClassicLabels;
+                            targetAdapter = geminiClassicAdapter; targetSpinner = geminiClassicSpinner;
+                            targetCustom = customGeminiClassicModel; preferred = currentForm.geminiModel;
+                        } else if (liveMode) {
+                            targetIds = grokLiveModelIds; targetLabels = grokLiveModelLabels;
+                            targetAdapter = grokLiveAdapter; targetSpinner = grokLiveSpinner;
+                            targetCustom = customGrokLiveModel; preferred = currentForm.grokLiveModel;
+                        } else {
+                            targetIds = grokClassicIds; targetLabels = grokClassicLabels;
+                            targetAdapter = grokClassicAdapter; targetSpinner = grokClassicSpinner;
+                            targetCustom = customGrokClassicModel; preferred = currentForm.grokModel;
+                        }
+                        targetIds.clear();
+                        if (forGemini && liveMode) targetIds.add(VoiceConfig.AUTO_MODEL);
+                        targetIds.addAll(fetched);
+                        targetIds.add(VoiceConfig.CUSTOM_OPTION);
+                        targetLabels.clear();
+                        targetLabels.addAll(buildModelLabels(targetIds));
                         targetAdapter.notifyDataSetChanged();
-                        int match = fetched.indexOf(preferred);
-                        targetSpinner.setSelection(match >= 0 ? match : 0);
+                        int match = targetIds.indexOf(preferred);
+                        if (match >= 0 && match < targetIds.size() - 1) {
+                            targetSpinner.setSelection(match);
+                        } else {
+                            targetSpinner.setSelection(forGemini && liveMode && fetched.size() > 0 ? 1 : 0);
+                        }
                         targetCustom.setVisibility(View.GONE);
-                        updateStatusBanner(statusView, "✓ " + fetched.size() + " modelos cargados desde "
-                                + currentForm.provider + ". Elige el que quieras.", false);
+                        updateStatusBanner(statusView, "✓ " + fetched.size() + " modelos "
+                                + (liveMode ? "en vivo " : "") + "cargados desde " + currentForm.provider + ".", false);
                     });
                 } catch (Exception error) {
                     MAIN.post(() -> {
@@ -343,14 +477,33 @@ public final class VoiceTranslation {
                 ("Gemini".equals(candidate.provider) ? geminiKey : grokKey).setError("Falta la clave API");
                 return;
             }
-            if (!candidate.activeModel().matches("[A-Za-z0-9._-]+")) {
+            String activeModel = candidate.activeModel();
+            if (!VoiceConfig.AUTO_MODEL.equals(activeModel) && !activeModel.matches("[A-Za-z0-9._-]+")) {
                 updateStatusBanner(statusView, "✗ Revisa el nombre del modelo", true);
                 return;
             }
-            updateStatusBanner(statusView, "Probando " + candidate.provider + " (" + candidate.activeModel()
-                    + ") y voz (" + candidate.language + ")…", false);
+            updateStatusBanner(statusView, "Probando " + candidate.provider
+                    + (candidate.isLiveMode() ? " en vivo" : "") + " (" + candidate.activeModelDisplay() + ")…", false);
             testButton.setEnabled(false);
             dialogExecutor.execute(() -> {
+                if (candidate.isLiveMode()) {
+                    try {
+                        String resolved = VoiceLiveClient.testLiveConnection(candidate);
+                        MAIN.post(() -> {
+                            if (!dialogOpen.get()) return;
+                            testButton.setEnabled(true);
+                            updateStatusBanner(statusView, "✓ Voz en vivo lista: " + candidate.provider
+                                    + " (" + resolved + " · voz " + candidate.activeVoice() + ").", false);
+                        });
+                    } catch (Exception error) {
+                        MAIN.post(() -> {
+                            if (!dialogOpen.get()) return;
+                            testButton.setEnabled(true);
+                            updateStatusBanner(statusView, "✗ " + safeErrorMessage(error, "No se pudo conectar en vivo"), true);
+                        });
+                    }
+                    return;
+                }
                 VoiceProvider helper = new VoiceProvider(candidate);
                 VoiceProvider prev = activeHelperProvider.getAndSet(helper);
                 if (prev != null) prev.close();
@@ -394,7 +547,8 @@ public final class VoiceTranslation {
                     ("Gemini".equals(next.provider) ? geminiKey : grokKey).setError("Falta la clave API");
                     return;
                 }
-                if (!next.geminiModel.matches("[A-Za-z0-9._-]+") || !next.grokModel.matches("[A-Za-z0-9._-]+")) {
+                if (!validModel(next.geminiLiveModel, true) || !validModel(next.grokLiveModel, false)
+                        || !validModel(next.geminiModel, false) || !validModel(next.grokModel, false)) {
                     toast(owner, "Revisa los nombres de los modelos");
                     return;
                 }
@@ -409,6 +563,12 @@ public final class VoiceTranslation {
             });
         });
         dialog.show();
+    }
+
+    private static boolean validModel(String value, boolean allowAuto) {
+        if (value == null || value.isEmpty()) return false;
+        if (allowAuto && VoiceConfig.AUTO_MODEL.equals(value)) return true;
+        return value.matches("[A-Za-z0-9._-]+");
     }
 
     private interface TtsCheckCallback {
@@ -452,40 +612,54 @@ public final class VoiceTranslation {
         return null;
     }
 
-    private static List<String> buildModelOptions(String[] presets, String currentValue) {
+    private static List<String> buildModelIds(String[] presets, String currentValue) {
         List<String> list = new ArrayList<>(Arrays.asList(presets));
         if (currentValue != null && !currentValue.trim().isEmpty() && !list.contains(currentValue.trim())) {
-            list.add(0, currentValue.trim());
+            int insertAt = list.contains(VoiceConfig.AUTO_MODEL) ? 1 : 0;
+            list.add(insertAt, currentValue.trim());
         }
         list.add(VoiceConfig.CUSTOM_OPTION);
         return list;
     }
 
-    private static void selectModelInSpinner(Spinner spinner, List<String> items, EditText customField, String value) {
-        int idx = value == null ? -1 : items.indexOf(value.trim());
-        if (idx >= 0 && idx < items.size() - 1) {
+    private static List<String> buildModelLabels(List<String> ids) {
+        List<String> labels = new ArrayList<>(ids.size());
+        for (String id : ids) {
+            labels.add(VoiceConfig.AUTO_MODEL.equals(id) ? VoiceConfig.AUTO_MODEL_LABEL : id);
+        }
+        return labels;
+    }
+
+    private static List<String> voiceLabels(String[][] voices) {
+        List<String> labels = new ArrayList<>(voices.length);
+        for (String[] entry : voices) labels.add(entry[1]);
+        return labels;
+    }
+
+    private static void selectModelById(Spinner spinner, List<String> ids, EditText customField, String value) {
+        int idx = value == null ? -1 : ids.indexOf(value.trim());
+        if (idx >= 0 && idx < ids.size() - 1) {
             spinner.setSelection(idx);
             customField.setVisibility(View.GONE);
         } else {
-            spinner.setSelection(items.size() - 1);
+            spinner.setSelection(ids.size() - 1);
             customField.setVisibility(View.VISIBLE);
         }
     }
 
-    private static void bindCustomModelToggle(Spinner spinner, List<String> items, EditText customField) {
+    private static void bindCustomToggle(Spinner spinner, List<String> ids, EditText customField) {
         spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                boolean isCustom = pos == items.size() - 1;
-                customField.setVisibility(isCustom ? View.VISIBLE : View.GONE);
+                customField.setVisibility(pos == ids.size() - 1 ? View.VISIBLE : View.GONE);
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
     }
 
-    private static String readSelectedModel(Spinner spinner, List<String> items, EditText customField) {
+    private static String readSelectedModelId(Spinner spinner, List<String> ids, EditText customField) {
         int pos = spinner.getSelectedItemPosition();
-        if (pos >= 0 && pos < items.size() - 1) {
-            return items.get(pos).trim();
+        if (pos >= 0 && pos < ids.size() - 1) {
+            return ids.get(pos).trim();
         }
         return customField.getText().toString().trim();
     }
@@ -550,31 +724,116 @@ public final class VoiceTranslation {
         final AtomicInteger pending = new AtomicInteger(), utterances = new AtomicInteger();
         final AtomicInteger translatedChunks = new AtomicInteger(), consecutiveErrors = new AtomicInteger();
         final AtomicInteger epoch = new AtomicInteger();
-        volatile boolean active = true, ready, speaking, buffering;
+        volatile boolean active = true, ready, speaking, buffering, paused, captured;
+        volatile String activeLiveModel = "";
         TextToSpeech tts;
+        VoiceAudioPlayer audioPlayer;
+        VoiceLiveClient liveClient;
         boolean closed, ended;
         int sequence;
+
+        private final Runnable idlePauseDisconnect = () -> {
+            if (active && paused && liveClient != null) {
+                Log.i(TAG, "Idle pause >25s: disconnecting Live WebSocket to save API usage");
+                liveClient.pauseAndDisconnectIdle();
+            }
+        };
 
         Session(Activity owner, Player player, VoiceConfig config) {
             this.owner = owner; this.player = player; this.config = config;
             provider = new VoiceProvider(config);
         }
 
+        boolean isLiveMode() { return config.isLiveMode(); }
+
+        boolean isSpeaking() {
+            if (!active || paused || buffering) return false;
+            if (isLiveMode()) return audioPlayer != null && audioPlayer.isSpeaking();
+            return speaking;
+        }
+
+        VoiceStreamPcm.Listener liveStreamListener() {
+            return new VoiceStreamPcm.Listener() {
+                @Override public void onTurnStart() {
+                    if (liveClient != null && active && !paused && !buffering) liveClient.onTurnStart();
+                }
+                @Override public void onAudioFrame(byte[] pcm16k, int avgAbs) {
+                    if (liveClient != null && active && !paused && !buffering) liveClient.onAudioFrame(pcm16k);
+                }
+                @Override public void onTurnEnd() {
+                    if (liveClient != null && active && !paused && !buffering) liveClient.onTurnEnd();
+                }
+            };
+        }
+
         String statusLine() {
+            if (paused) return "En pausa (se reanuda automáticamente al reproducir)";
             if (buffering) return "Esperando carga del vídeo…";
+            String modelName = isLiveMode() && !activeLiveModel.isEmpty() ? activeLiveModel : config.activeModelDisplay();
             int count = translatedChunks.get();
+            String prefix = isLiveMode() ? "En vivo · " : "Activa · ";
             if (count > 0) {
-                return "Activa · " + config.provider + " (" + config.activeModel() + " → " + config.language
-                        + ") · " + count + (count == 1 ? " fragmento traducido" : " fragmentos traducidos");
+                return prefix + config.provider + " (" + modelName + " → " + config.language
+                        + ") · " + count + (count == 1 ? " intervención traducida" : " intervenciones traducidas");
             }
-            return "Activa · " + config.provider + " (" + config.activeModel() + " → " + config.language
-                    + ") · escuchando audio…";
+            return prefix + config.provider + " (" + modelName + " → " + config.language + ") · escuchando…";
         }
 
         void start() {
-            Log.i(TAG, "Session start: provider=" + config.provider + " model=" + config.activeModel()
-                    + " lang=" + config.language);
+            Log.i(TAG, "Session start: mode=" + config.mode + " provider=" + config.provider
+                    + " model=" + config.activeModel() + " lang=" + config.language);
             player.addListener(this);
+            if (isLiveMode()) {
+                startLive();
+            } else {
+                startClassic();
+            }
+        }
+
+        private void startLive() {
+            audioPlayer = new VoiceAudioPlayer();
+            liveClient = new VoiceLiveClient(config, new VoiceLiveClient.Callback() {
+                @Override public void onConnected(String resolvedModel) {
+                    if (!active) return;
+                    boolean firstConnect = !ready;
+                    activeLiveModel = resolvedModel;
+                    ready = true;
+                    setStatus(statusLine(), false);
+                    if (firstConnect) {
+                        MAIN.post(() -> {
+                            if (!active) return;
+                            toast(owner, "Voz en vivo activada: " + config.provider + " (" + resolvedModel
+                                    + " → " + config.language + ")");
+                            MAIN.postDelayed(captureWatchdog, 15000);
+                        });
+                    }
+                }
+
+                @Override public void onAudioOutput(byte[] pcm, int sampleRate) {
+                    if (!active || paused || buffering) return;
+                    VoiceAudioPlayer p = audioPlayer;
+                    if (p != null) p.enqueue(pcm, sampleRate);
+                }
+
+                @Override public void onTurnCompleted() {
+                    if (!active) return;
+                    translatedChunks.incrementAndGet();
+                    setStatus(statusLine(), false);
+                }
+
+                @Override public void onReconnecting(String reason) {
+                    if (!active) return;
+                    setStatus(reason, false);
+                }
+
+                @Override public void onFatalError(String message) {
+                    fail(message);
+                }
+            });
+            liveClient.start();
+        }
+
+        private void startClassic() {
             tts = new TextToSpeech(owner.getApplicationContext(), status -> MAIN.post(() -> {
                 if (!active) return;
                 if (status != TextToSpeech.SUCCESS) {
@@ -618,19 +877,17 @@ public final class VoiceTranslation {
             }));
         }
 
-        volatile boolean captured;
         private final Runnable captureWatchdog = () -> {
-            if (active && !captured) {
+            if (active && !paused && !captured) {
                 Log.w(TAG, "Capture watchdog triggered: no PCM frames received in 15s");
                 fail("No se pudo capturar el audio. Desactiva la salida directa/bit-perfect y prueba de nuevo.");
             }
         };
 
         void offer(byte[] wav) {
-            if (!active || !ready || buffering) return;
+            if (!active || !ready || buffering || paused) return;
             captured = true;
             if (pending.get() >= 2) {
-                // Bound lag instead of killing translation when a chunk takes longer than 6s.
                 Log.i(TAG, "Skipping chunk while API backlog is full (pending=" + pending.get() + ")");
                 return;
             }
@@ -647,8 +904,6 @@ public final class VoiceTranslation {
                             translatedChunks.incrementAndGet();
                             setStatus(statusLine(), false);
                         }
-                        Log.i(TAG, "Chunk translated: nonEmpty=" + !translated.isEmpty()
-                                + " total=" + translatedChunks.get());
                         queueDelivery(translated, chunkEpoch);
                     } catch (Exception error) {
                         pending.decrementAndGet();
@@ -666,8 +921,6 @@ public final class VoiceTranslation {
             } catch (RejectedExecutionException ignored) { pending.decrementAndGet(); }
         }
 
-        // Keep the work counted until the main thread has actually enqueued speech. Otherwise
-        // an end-of-video event can close the session while its final delivery is still queued.
         void queueDelivery(String text) { queueDelivery(text, epoch.get()); }
 
         void queueDelivery(String text, int chunkEpoch) {
@@ -682,7 +935,8 @@ public final class VoiceTranslation {
         }
 
         private void speak(String text) {
-            if (!active || !ready || buffering || (!player.isPlaying() && !ended) || text == null || text.isEmpty()) return;
+            if (!active || !ready || buffering || paused || (!player.isPlaying() && !ended)
+                    || text == null || text.isEmpty() || tts == null) return;
             if (text.length() > TextToSpeech.getMaxSpeechInputLength()) {
                 text = text.substring(0, TextToSpeech.getMaxSpeechInputLength());
             }
@@ -690,7 +944,6 @@ public final class VoiceTranslation {
             params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC);
             int mode;
             if (utterances.get() >= 2) {
-                // Flush stale backlog and catch up with the newest translation instead of stopping.
                 mode = TextToSpeech.QUEUE_FLUSH;
                 utterances.set(1);
             } else {
@@ -708,6 +961,7 @@ public final class VoiceTranslation {
             speaking = false;
             utterances.set(0);
             if (tts != null) tts.stop();
+            if (audioPlayer != null) audioPlayer.flush();
         }
 
         void fail(String message) {
@@ -726,28 +980,47 @@ public final class VoiceTranslation {
         void close() {
             if (closed) return;
             closed = true;
-            active = false; ready = false; speaking = false; buffering = false;
+            active = false; ready = false; speaking = false; buffering = false; paused = false;
             MAIN.removeCallbacks(captureWatchdog);
+            MAIN.removeCallbacks(idlePauseDisconnect);
             player.removeListener(this);
-            provider.close(); worker.shutdownNow();
+            provider.close();
+            worker.shutdownNow();
+            if (liveClient != null) { liveClient.close(); liveClient = null; }
+            if (audioPlayer != null) { audioPlayer.close(); audioPlayer = null; }
             if (tts != null) { tts.stop(); tts.shutdown(); tts = null; }
         }
 
         @Override public void onPlayWhenReadyChanged(boolean playWhenReady, int reason) {
-            if (!playWhenReady) stop();
+            if (!playWhenReady) {
+                paused = true;
+                setStatus(statusLine(), false);
+                if (audioPlayer != null) audioPlayer.pause();
+                if (tts != null) { speaking = false; utterances.set(0); tts.stop(); }
+                MAIN.removeCallbacks(idlePauseDisconnect);
+                MAIN.postDelayed(idlePauseDisconnect, IDLE_PAUSE_DISCONNECT_MS);
+            } else if (paused) {
+                paused = false;
+                MAIN.removeCallbacks(idlePauseDisconnect);
+                setStatus(statusLine(), false);
+                if (audioPlayer != null) audioPlayer.resume();
+                if (liveClient != null) liveClient.resumeIfNeeded();
+            }
         }
 
         @Override public void onPlaybackStateChanged(int state) {
             if (state == Player.STATE_BUFFERING) {
                 buffering = true;
                 setStatus(statusLine(), false);
-                clearSpokenBacklog();
+                if (audioPlayer != null) audioPlayer.pause();
+                if (tts != null) { speaking = false; utterances.set(0); tts.stop(); }
                 return;
             }
             if (state == Player.STATE_READY) {
                 if (buffering) {
                     buffering = false;
                     setStatus(statusLine(), false);
+                    if (!paused && audioPlayer != null) audioPlayer.resume();
                 }
                 return;
             }
@@ -756,7 +1029,14 @@ public final class VoiceTranslation {
         }
 
         private void finishIfDone() {
-            if (current == this && ended && pending.get() == 0 && utterances.get() == 0) stop();
+            if (current != this || !ended) return;
+            if (isLiveMode()) {
+                // Wait briefly for remaining dubbed audio to finish playing before stopping.
+                if (audioPlayer == null || !audioPlayer.isSpeaking()) stop();
+                else MAIN.postDelayed(this::finishIfDone, 400);
+            } else if (pending.get() == 0 && utterances.get() == 0) {
+                stop();
+            }
         }
 
         @Override public void onPositionDiscontinuity(Player.PositionInfo before, Player.PositionInfo after, int reason) {
@@ -765,6 +1045,7 @@ public final class VoiceTranslation {
             } else if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                 epoch.incrementAndGet();
                 provider.cancelCurrent();
+                if (liveClient != null) liveClient.onSeek();
                 clearSpokenBacklog();
             }
         }

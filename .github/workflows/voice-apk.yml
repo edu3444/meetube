@@ -27,7 +27,7 @@ jobs:
       - name: Test audio conversion
         run: |
           mkdir -p build/voice-tests
-          javac -d build/voice-tests mobile/src/stmobile/java/com/newtube/mobile/voice/VoicePcm.java tools/voice-tests/VoicePcmTest.java
+          javac -d build/voice-tests mobile/src/stmobile/java/com/newtube/mobile/voice/VoicePcm.java mobile/src/stmobile/java/com/newtube/mobile/voice/VoiceStreamPcm.java tools/voice-tests/VoicePcmTest.java
           java -cp build/voice-tests com.newtube.mobile.voice.VoicePcmTest
       - name: Install Android platform
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
@@ -37,11 +37,11 @@ jobs:
       - name: Build and verify voice module
         run: |
           chmod +x gradlew
-          ./gradlew -PvoiceSideBySide=beta5 :mobile:assembleStmobileDebug :mobile:testStmobileDebugUnitTest --tests 'com.newtube.mobile.voice.*' --stacktrace
+          ./gradlew -PvoiceSideBySide=beta6 :mobile:assembleStmobileDebug :mobile:testStmobileDebugUnitTest --tests 'com.newtube.mobile.voice.*' --stacktrace
       - name: Keep installable APK
         uses: actions/upload-artifact@v4
         with:
-          name: MeeTube-Voice-Beta-5
+          name: MeeTube-Voice-Beta-6
           path: mobile/build/outputs/apk/stmobile/debug/*.apk
           if-no-files-found: error
           retention-days: 14

@@ -9,6 +9,8 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.ConscryptMode;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
 import okhttp3.OkHttpClient;
@@ -55,17 +57,23 @@ public class VoiceProviderTest {
         provider.close();
     }
 
-    @Test public void listModelsFiltersGeminiAndGrokResponses() throws Exception {
+    @Test public void listModelsAndLiveModelsFilterCorrectly() throws Exception {
         VoiceConfig gemini = new VoiceConfig(); gemini.provider = "Gemini"; gemini.geminiKey = "k";
+        String geminiListJson = "{\"models\":["
+                + "{\"name\":\"models/gemini-2.5-flash\",\"supportedGenerationMethods\":[\"generateContent\"]},"
+                + "{\"name\":\"models/gemini-2.5-flash-native-audio-preview-12-2025\",\"supportedGenerationMethods\":[\"bidiGenerateContent\"]},"
+                + "{\"name\":\"models/gemini-live-2.5-flash-preview\",\"supportedGenerationMethods\":[\"bidiGenerateContent\"]},"
+                + "{\"name\":\"models/text-embedding-004\",\"supportedGenerationMethods\":[\"embedContent\"]}"
+                + "]}";
         List<Request> geminiReqs = new ArrayList<>();
-        VoiceProvider gp = new VoiceProvider(gemini, client(geminiReqs,
-                "{\"models\":[{\"name\":\"models/gemini-2.5-flash\",\"supportedGenerationMethods\":[\"generateContent\"]},"
-                        + "{\"name\":\"models/text-embedding-004\",\"supportedGenerationMethods\":[\"embedContent\"]},"
-                        + "{\"name\":\"models/gemini-3.8-flash\",\"supportedGenerationMethods\":[\"generateContent\"]}]}"));
-        List<String> geminiModels = gp.listModels();
-        assertEquals(2, geminiModels.size());
-        assertTrue(geminiModels.contains("gemini-2.5-flash"));
-        assertTrue(geminiModels.contains("gemini-3.8-flash"));
+        VoiceProvider gp = new VoiceProvider(gemini, client(geminiReqs, geminiListJson, geminiListJson));
+        List<String> classicModels = gp.listModels();
+        assertEquals(1, classicModels.size());
+        assertEquals("gemini-2.5-flash", classicModels.get(0));
+
+        List<String> liveModels = gp.listLiveModels();
+        assertEquals(2, liveModels.size());
+        assertEquals("gemini-2.5-flash-native-audio-preview-12-2025", liveModels.get(0));
         gp.close();
 
         VoiceConfig grok = new VoiceConfig(); grok.provider = "Grok"; grok.grokKey = "k";
@@ -77,6 +85,23 @@ public class VoiceProviderTest {
         assertEquals("grok-4.20-non-reasoning", grokModels.get(0));
         assertTrue(grokModels.contains("grok-4"));
         xp.close();
+    }
+
+    @Test public void streamPcmCapturesWhispersAndPacesContinuousSpeech() {
+        List<String> events = new ArrayList<>();
+        VoiceStreamPcm stream = new VoiceStreamPcm(16000, 1, false, new VoiceStreamPcm.Listener() {
+            @Override public void onTurnStart() { events.add("START"); }
+            @Override public void onAudioFrame(byte[] pcm16k, int avgAbs) { events.add("FRAME:" + avgAbs); }
+            @Override public void onTurnEnd() { events.add("END"); }
+        });
+        // Feed 4 seconds of soft whisper (amplitude 25, well below old 40 threshold).
+        ByteBuffer whisper = ByteBuffer.allocate(16000 * 4 * 2).order(ByteOrder.LITTLE_ENDIAN);
+        while (whisper.hasRemaining()) whisper.putShort((short) 25);
+        whisper.flip();
+        stream.accept(whisper);
+        assertTrue("whisper triggers turn start", events.contains("START"));
+        assertTrue("continuous whisper auto-closes at 3.6s window", events.contains("END"));
+        assertEquals(24000, VoiceLiveClient.parseSampleRate("audio/pcm;rate=24000", 16000));
     }
 
     @Test public void testConnectionUsesTextOnlyEndpoint() throws Exception {
@@ -136,14 +161,21 @@ public class VoiceProviderTest {
 
     @Test public void configPersistsInPrivateNoBackupDirectoryAndResolvesLanguages() throws Exception {
         Application app = RuntimeEnvironment.getApplication();
-        VoiceConfig config = new VoiceConfig(); config.grokKey = "local-test-key";
-        config.language = "fr-FR"; config.save(app);
+        VoiceConfig config = new VoiceConfig();
+        config.mode = VoiceConfig.MODE_LIVE;
+        config.grokKey = "local-test-key";
+        config.language = "fr-FR";
+        config.geminiVoice = "Aoede";
+        config.save(app);
         assertTrue(new java.io.File(app.getNoBackupFilesDir(), "voice-translation.json").isFile());
         VoiceConfig read = VoiceConfig.load(app);
+        assertEquals(VoiceConfig.MODE_LIVE, read.mode);
         assertEquals("local-test-key", read.grokKey);
         assertEquals("fr-FR", read.language);
+        assertEquals("Aoede", read.geminiVoice);
         assertEquals(0, VoiceConfig.languagePresetIndex("es"));
         assertTrue(VoiceConfig.languagePromptName("es").contains("Spanish"));
+        assertTrue(VoiceConfig.expressiveDubbingInstruction("en-US").toLowerCase().contains("whisper"));
         assertEquals(-1, VoiceConfig.languagePresetIndex("nl-NL"));
     }
 

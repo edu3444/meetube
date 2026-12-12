@@ -27,7 +27,7 @@ public final class VoicePcm {
     public void reset() { size = 0; phase = 0; energy = 0; }
 
     public void finish() {
-        if (size > 0 && energy / (size / 2) > 40) output.accept(wav());
+        if (size > 0 && energy / (size / 2) > 14) output.accept(wav());
         reset();
     }
 
@@ -48,8 +48,8 @@ public final class VoicePcm {
             pcm[size++] = (byte) (sample >> 8);
             energy += Math.abs(sample);
             if (size == pcm.length) {
-                // Skip digital silence, not a speech detector: music can still be uploaded.
-                if (energy / (size / 2) > 40) output.accept(wav());
+                // Low threshold so quiet whispers are still captured, while digital silence is skipped.
+                if (energy / (size / 2) > 14) output.accept(wav());
                 size = 0;
                 energy = 0;
             }

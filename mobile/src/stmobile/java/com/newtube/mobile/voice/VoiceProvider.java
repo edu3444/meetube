@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -173,7 +174,7 @@ final class VoiceProvider {
         return out.array();
     }
 
-    /** Fetches available model IDs directly from the selected provider's API. */
+    /** Fetches available classic (REST) model IDs directly from the selected provider's API. */
     List<String> listModels() throws Exception {
         List<String> models = new ArrayList<>();
         if ("Gemini".equals(config.provider)) {
@@ -191,8 +192,8 @@ final class VoiceProvider {
                     String lower = name.toLowerCase(Locale.ROOT);
                     if (!lower.startsWith("gemini-")) continue;
                     if (lower.contains("embedding") || lower.contains("imagen") || lower.contains("veo")
-                            || lower.contains("aqa") || lower.contains("tts")) continue;
-                    if (!supportsGenerateContent(item.optJSONArray("supportedGenerationMethods"))) continue;
+                            || lower.contains("aqa") || lower.contains("tts") || lower.contains("native-audio")) continue;
+                    if (!supportsMethod(item.optJSONArray("supportedGenerationMethods"), "generateContent")) continue;
                     if (name.matches("[A-Za-z0-9._-]+") && !models.contains(name)) models.add(name);
                 }
             }
@@ -232,10 +233,83 @@ final class VoiceProvider {
         return models;
     }
 
-    private static boolean supportsGenerateContent(JSONArray methods) {
-        if (methods == null) return true;
+    /** Fetches available Live (WebSocket bidirectional audio-to-audio) models from the API. */
+    List<String> listLiveModels() throws Exception {
+        List<String> models = new ArrayList<>();
+        if ("Gemini".equals(config.provider)) {
+            JSONObject result = send(new Request.Builder()
+                    .url("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+                    .header("x-goog-api-key", config.geminiKey)
+                    .get().build());
+            JSONArray array = result.optJSONArray("models");
+            if (array != null) {
+                for (int i = 0; i < array.length(); i++) {
+                    JSONObject item = array.optJSONObject(i);
+                    if (item == null) continue;
+                    String name = item.optString("name", "");
+                    if (name.startsWith("models/")) name = name.substring("models/".length());
+                    if (!supportsMethod(item.optJSONArray("supportedGenerationMethods"), "bidiGenerateContent")) {
+                        continue;
+                    }
+                    if (name.matches("[A-Za-z0-9._-]+") && !models.contains(name)) models.add(name);
+                }
+            }
+            Collections.sort(models, (a, b) -> {
+                int scoreA = liveModelScore(a);
+                int scoreB = liveModelScore(b);
+                if (scoreA != scoreB) return Integer.compare(scoreB, scoreA);
+                return b.compareToIgnoreCase(a);
+            });
+            return models;
+        }
+        // Grok Realtime voices: query /v1/models to validate key & include any advertised voice models.
+        JSONObject result = send(new Request.Builder()
+                .url("https://api.x.ai/v1/models")
+                .header("Authorization", "Bearer " + config.grokKey)
+                .get().build());
+        JSONArray data = result.optJSONArray("data");
+        if (data != null) {
+            for (int i = 0; i < data.length(); i++) {
+                JSONObject item = data.optJSONObject(i);
+                if (item == null) continue;
+                String id = item.optString("id", "").trim();
+                String lower = id.toLowerCase(Locale.ROOT);
+                if ((lower.contains("voice") || lower.contains("realtime"))
+                        && !lower.contains("transcribe") && !lower.contains("tts")
+                        && id.matches("[A-Za-z0-9._-]+") && !models.contains(id)) {
+                    models.add(id);
+                }
+            }
+        }
+        for (String preset : VoiceConfig.GROK_LIVE_MODELS) {
+            if (!models.contains(preset)) models.add(preset);
+        }
+        return models;
+    }
+
+    /** Picks the best active Gemini bidiGenerateContent (native audio) model on this API key. */
+    String resolveBestGeminiLiveModel() throws Exception {
+        List<String> live = listLiveModels();
+        if (!live.isEmpty()) return live.get(0);
+        throw new IOException("Tu clave Gemini no tiene modelos de audio en vivo (bidiGenerateContent) disponibles. Prueba el modo Clásico.");
+    }
+
+    private static int liveModelScore(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        int score = 0;
+        if (lower.contains("native-audio")) score += 100;
+        if (lower.contains("live")) score += 40;
+        if (lower.contains("latest")) score += 20;
+        if (lower.contains("flash")) score += 10;
+        if (lower.contains("dialog")) score += 5;
+        if (lower.contains("thinking")) score -= 15;
+        return score;
+    }
+
+    private static boolean supportsMethod(JSONArray methods, String required) {
+        if (methods == null) return "generateContent".equals(required);
         for (int i = 0; i < methods.length(); i++) {
-            if ("generateContent".equals(methods.optString(i))) return true;
+            if (required.equals(methods.optString(i))) return true;
         }
         return false;
     }
